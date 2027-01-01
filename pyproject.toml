@@ -2,6 +2,7 @@
 name = "ergo-stream"
 version = "0.1.0"
 description = "Layer-streaming inference for the Ergo MoE model on a single small GPU"
+license = "Apache-2.0"
 requires-python = ">=3.10"
 dependencies = ["torch>=2.8", "transformers>=5.27", "safetensors", "numpy", "fastapi", "uvicorn"]
 

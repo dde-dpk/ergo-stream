@@ -80,3 +80,8 @@ bound by combined read bandwidth, about 1 GB/s.
 - **Speculative expert prefetch.** Experts are only read after the router runs for that layer.
 - **Real-scale tuning.** `--dense-cache-gb` and `--expert-cache-gb` must fit in about 22 GiB usable
   alongside lm_head (4.3 GB), the KV cache and the working set. 14.5 + 1.5 ran out of memory; 12 + 1 fits.
+
+## License
+
+Apache-2.0; see [LICENSE](LICENSE). `tests/_mxfp_reference.py` is vendored from Triton's `triton_kernels`
+(via vLLM) and stays under its original MIT license, reproduced at the top of that file.
