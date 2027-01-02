@@ -15,6 +15,8 @@ are read, in parallel from every storage copy that has them.
 | `ergo_stream/server.py` | FastAPI `/v1/completions`, `/health`, `/stats`. Binds to 127.0.0.1. |
 | `ergo_stream/tiny.py` | A tiny random Ergo with the real architecture, for testing. |
 | `tests/test_parity.py` | Engine vs `ErgoForCausalLM`: fp32 and bf16, prefill, incremental decode, zero-cache streaming, generation. |
+| `ergo_stream/static/chat.html` | The chat page served at `/`: streaming, stop, thinking toggle, no dependencies. |
+| `tests/test_server.py` | Chat streaming, thinking channels, request validation, KV prefix reuse, stop. |
 | `tests/test_tiers.py` | Partial and mismatched sources, cache admission under cyclic access, dense pinning. |
 
 ## Usage (on the EC2 box, `~/ergo-stream`)
@@ -25,7 +27,24 @@ PYTHONPATH=. .venv/bin/python -m ergo_stream.repack SRC_HF_DIR PACKED_DIR
 PYTHONPATH=. .venv/bin/python -m ergo_stream.server PACKED_DIR --dense-cache-gb 8 --expert-cache-gb 8
 ```
 
-To reach the server from Windows, open an SSH tunnel with plink (`-L 8100:localhost:8100`).
+To reach the server from Windows, open an SSH tunnel with plink (`-L 127.0.0.1:8100:127.0.0.1:8100`).
+
+## Chat page
+
+`demo/chat_server.sh` starts the server for the real model with the tiered sources. Open `http://localhost:8100/`
+through the tunnel. The page streams tokens from `POST /v1/chat`, which sends newline-delimited JSON events:
+`start`, `prefill`, `token` (channel `thinking` or `answer`), then `done` or `error`.
+
+- **Follow-up turns reuse the KV cache** when the new prompt extends the tokens already fed. A second turn
+  prefilled 14 new tokens in 150 s and reused 62, where a cold 61-token prompt took 308 s.
+- **Thinking is off by default.** The server closes Ergo's `<ctrl1>` thinking block right away, which is the same
+  `<ctrl1><ctrl2>` the chat template writes for past turns. With thinking on, a one-word answer used all
+  12 tokens on reasoning first.
+- **One generation at a time.** A second request gets `409 busy`. Stop (or closing the page) takes effect after
+  the current token. The prefill itself can't be interrupted.
+- Routed experts are loaded onto the GPU 16 at a time (`expert_batch`). A long prompt can route to all 256
+  experts of a layer (~9 GB), which ran out of memory before this change.
+- There is no authentication, so keep `--host 127.0.0.1`.
 
 ## MXFP4 (the 626 GB `Amazon-FMR/Ergo` checkpoint)
 

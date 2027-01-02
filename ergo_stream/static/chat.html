@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ergo (streaming)</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #fff; --text: #1d2330; --muted: #6b7385; --line: #e2e5eb;
+    --user: #2f5bd3; --user-text: #fff; --think: #f1f2f5; --accent: #2f5bd3; --danger: #c23b3b;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14161b; --panel: #1c1f26; --text: #e4e7ee; --muted: #9098aa; --line: #2c313b;
+      --user: #3d67dc; --think: #242831; --accent: #6b8ff0; --danger: #e06a6a;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; height: 100vh; display: flex; flex-direction: column;
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--text);
+  }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 10px 20px;
+    border-bottom: 1px solid var(--line); background: var(--panel);
+  }
+  header h1 { font-size: 16px; margin: 0; font-weight: 600; white-space: nowrap; }
+  header .health { font-size: 13px; color: var(--muted); }
+  header .spacer { flex: 1; }
+  header label { font-size: 13px; color: var(--muted); display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+  header input { width: 64px; padding: 3px 6px; border: 1px solid var(--line); border-radius: 6px;
+                 background: var(--bg); color: var(--text); font: inherit; }
+  header button { font-size: 13px; }
+  #log { flex: 1; overflow-y: auto; padding: 24px 20px; }
+  .wrap { max-width: 820px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+  .msg { white-space: pre-wrap; word-wrap: break-word; }
+  .user { align-self: flex-end; max-width: 80%; background: var(--user); color: var(--user-text);
+          padding: 10px 14px; border-radius: 14px 14px 4px 14px; }
+  .assistant { align-self: stretch; }
+  .assistant .answer { padding: 2px 2px; }
+  .assistant .answer:empty::before { content: "…"; color: var(--muted); }
+  details.thinking { background: var(--think); border-radius: 8px; padding: 6px 10px; margin-bottom: 6px;
+                     color: var(--muted); font-size: 13px; }
+  details.thinking summary { cursor: pointer; }
+  details.thinking div { white-space: pre-wrap; margin-top: 6px; }
+  .meta { font-size: 12px; color: var(--muted); margin-top: 4px; }
+  .error { color: var(--danger); }
+  .empty { color: var(--muted); text-align: center; margin-top: 18vh; }
+  .empty b { color: var(--text); }
+  footer { border-top: 1px solid var(--line); background: var(--panel); padding: 12px 20px; }
+  footer .wrap { flex-direction: row; gap: 10px; align-items: flex-end; }
+  textarea { flex: 1; resize: none; min-height: 44px; max-height: 200px; padding: 10px 12px;
+             border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--text); font: inherit; }
+  textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+  button { padding: 10px 16px; border: 0; border-radius: 10px; background: var(--accent); color: #fff;
+           font: inherit; cursor: pointer; }
+  button.secondary { background: transparent; color: var(--muted); border: 1px solid var(--line); padding: 5px 10px; }
+  button.stop { background: var(--danger); }
+  button:disabled { opacity: .5; cursor: default; }
+  #status { max-width: 820px; margin: 0 auto 8px; font-size: 12px; color: var(--muted); min-height: 18px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Ergo <span style="font-weight:400;color:var(--muted)">layer-streaming</span></h1>
+  <span class="health" id="health">checking…</span>
+  <span class="spacer"></span>
+  <label>Max tokens <input id="maxTokens" type="number" min="1" max="4096" value="32"></label>
+  <label>Temperature <input id="temperature" type="number" min="0" max="2" step="0.1" value="0"></label>
+  <label title="Let Ergo reason before answering. Each thinking token also takes ~40 s."><input id="thinking" type="checkbox" style="width:auto"> Thinking</label>
+  <button class="secondary" id="clear">New chat</button>
+</header>
+
+<main id="log"><div class="wrap" id="messages">
+  <div class="empty" id="empty">
+    <b>Each token takes about 40 seconds.</b><br>
+    The model streams its 1.1T weights from disk for every token, so the first reply takes a few minutes.<br>
+    Follow-up turns reuse the conversation's cache when they can.
+  </div>
+</div></main>
+
+<footer>
+  <div id="status"></div>
+  <div class="wrap">
+    <textarea id="input" rows="1" placeholder="Message Ergo"></textarea>
+    <button id="send">Send</button>
+  </div>
+</footer>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const history = [];          // {role, content}; assistant content is the visible answer only
+let controller = null;       // AbortController of the running request
+let timer = null;
+
+function fmt(s) {
+  if (s == null) return "–";
+  return s >= 90 ? `${Math.floor(s / 60)}m ${Math.round(s % 60)}s` : `${s.toFixed(1)}s`;
+}
+
+function setStatus(text) { $("status").textContent = text; }
+
+function bubble(role) {
+  $("empty")?.remove();
+  const el = document.createElement("div");
+  el.className = `msg ${role}`;
+  $("messages").appendChild(el);
+  return el;
+}
+
+function scroll() { const log = $("log"); log.scrollTop = log.scrollHeight; }
+
+function setBusy(busy) {
+  const b = $("send");
+  b.textContent = busy ? "Stop" : "Send";
+  b.classList.toggle("stop", busy);
+  $("input").disabled = busy;
+  $("clear").disabled = busy;
+  if (!busy) { clearInterval(timer); timer = null; $("input").focus(); }
+}
+
+async function checkHealth() {
+  try {
+    const r = await fetch("/health");
+    const j = await r.json();
+    $("health").textContent = j.busy ? "● busy" : "● ready";
+    $("health").style.color = j.busy ? "#c98a1b" : "#2e9b57";
+  } catch { $("health").textContent = "● offline"; $("health").style.color = "#c23b3b"; }
+}
+
+async function send() {
+  const text = $("input").value.trim();
+  if (!text) return;
+  $("input").value = ""; autosize();
+  bubble("user").textContent = text;
+  history.push({ role: "user", content: text });
+
+  const box = bubble("assistant");
+  const thinking = document.createElement("details");
+  thinking.className = "thinking"; thinking.hidden = true;
+  thinking.innerHTML = "<summary>Thinking</summary><div></div>";
+  const answer = document.createElement("div"); answer.className = "answer";
+  const meta = document.createElement("div"); meta.className = "meta";
+  box.append(thinking, answer, meta);
+  scroll();
+
+  controller = new AbortController();
+  setBusy(true);
+  const t0 = performance.now();
+  let phase = "Sending", nTok = 0, lastTok = null, promptTokens = 0, answerText = "", decodeSec = [];
+  timer = setInterval(() => {
+    const el = (performance.now() - t0) / 1000;
+    if (phase === "prefill") setStatus(`Reading the prompt (${promptTokens} tokens) through all 64 layers… ${fmt(el)}`);
+    else if (phase === "decode") {
+      const since = (performance.now() - lastTok) / 1000;
+      const avg = decodeSec.length ? decodeSec.reduce((a, b) => a + b, 0) / decodeSec.length : null;
+      setStatus(`Generating: ${nTok} tokens, ${avg ? fmt(avg) + " per token" : "…"}; next token ${fmt(since)}`);
+    }
+  }, 500);
+
+  try {
+    const r = await fetch("/v1/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        messages: history,
+        max_tokens: parseInt($("maxTokens").value, 10) || 32,
+        temperature: parseFloat($("temperature").value) || 0,
+        thinking: $("thinking").checked,
+      }),
+      signal: controller.signal,
+    });
+    if (!r.ok) {
+      const j = await r.json().catch(() => ({}));
+      throw new Error(j.detail ? (typeof j.detail === "string" ? j.detail : JSON.stringify(j.detail)) : `HTTP ${r.status}`);
+    }
+    const reader = r.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl); buf = buf.slice(nl + 1);
+        if (!line.trim()) continue;
+        const ev = JSON.parse(line);
+        if (ev.type === "start") { phase = "prefill"; promptTokens = ev.prompt_tokens; }
+        else if (ev.type === "prefill") {
+          phase = "decode"; lastTok = performance.now();
+          meta.textContent = `prompt ${ev.tokens} new tokens in ${fmt(ev.seconds)}` +
+            (ev.reused_tokens ? `, ${ev.reused_tokens} reused from cache` : "");
+        } else if (ev.type === "token") {
+          nTok++; lastTok = performance.now();
+          if (nTok > 1) decodeSec.push(ev.seconds);
+          if (ev.channel === "thinking") {
+            thinking.hidden = false;
+            thinking.querySelector("div").textContent += ev.text;
+          } else {
+            answerText += ev.text;
+            answer.textContent = answerText;
+          }
+          scroll();
+        } else if (ev.type === "done") {
+          const avg = ev.seconds_per_token;
+          meta.textContent += ` · ${ev.completion_tokens} tokens` + (avg ? `, ${fmt(avg)} per token` : "") +
+            (ev.stopped ? " · stopped" : ev.finish_reason === "length" ? " · hit max tokens" : "");
+        } else if (ev.type === "error") {
+          throw new Error(ev.message);
+        }
+      }
+    }
+    setStatus("");
+  } catch (e) {
+    if (e.name === "AbortError") setStatus("Stopped. The server finishes the current token first.");
+    else { const err = document.createElement("div"); err.className = "meta error"; err.textContent = e.message;
+           box.appendChild(err); setStatus(""); }
+  } finally {
+    if (answerText.trim()) history.push({ role: "assistant", content: answerText.trim() });
+    else history.pop();  // nothing came back: drop the unanswered turn so the history keeps alternating
+    controller = null;
+    setBusy(false);
+    checkHealth();
+  }
+}
+
+function autosize() { const t = $("input"); t.style.height = "auto"; t.style.height = Math.min(t.scrollHeight, 200) + "px"; }
+
+$("send").onclick = () => (controller ? controller.abort() : send());
+$("input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); if (!controller) send(); }
+});
+$("input").addEventListener("input", autosize);
+$("clear").onclick = () => { history.length = 0; $("messages").innerHTML = ""; setStatus(""); };
+checkHealth(); setInterval(checkHealth, 15000);
+$("input").focus();
+</script>
+</body>
+</html>

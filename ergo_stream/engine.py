@@ -72,6 +72,8 @@ class GenerationResult:
     token_ids: list[int]
     prefill: StepStats | None = None
     decode: list[StepStats] = field(default_factory=list)
+    reused_tokens: int = 0  # prompt tokens served from the KV cache of the previous call
+    stopped: bool = False  # ended early because should_stop() returned True
 
 
 class ErgoStreamingEngine:
@@ -85,6 +87,7 @@ class ErgoStreamingEngine:
         attn_query_chunk: int = 1024,
         sources=None,
         prefetch_depth: int = 2,
+        expert_batch: int = 16,
     ):
         self.cfg = c = ErgoConfig.from_pretrained(packed_dir)
         self.device = torch.device(device)
@@ -102,6 +105,7 @@ class ErgoStreamingEngine:
         self.layer_types = list(c.layer_types)
         self.mlp_types = list(c.mlp_layer_types)
         self.q_chunk = attn_query_chunk
+        self.expert_batch = expert_batch
 
         rp = c.rope_parameters
         rp = rp if "rope_type" in rp else rp["sliding_attention"]
@@ -115,6 +119,7 @@ class ErgoStreamingEngine:
     def reset(self) -> None:
         self.kv: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None] = [None] * self.L
         self.seq_len = 0
+        self.fed: list[int] = []  # every token fed through forward() since the last reset
 
     # ---- one forward step over n new tokens ------------------------------------------------
     @torch.inference_mode()
@@ -136,6 +141,7 @@ class ErgoStreamingEngine:
             h = self._layer(li, w, h, pos, cos, sin)
         self.store.prefetch_dense(0)
         self.seq_len += n
+        self.fed.extend(ids.tolist())
 
         h = _rms(h, self.store.resident["norm.weight"], self.eps)
         if not all_logits:
@@ -214,13 +220,17 @@ class ErgoStreamingEngine:
         wts = wts.to(xs.dtype).float()
 
         needed = idx.unique().tolist()
-        records = self.store.get_experts(li, needed)
         proj = xs.new_zeros(T, self.top_k, H)
-        for e in needed:
-            tok, slot = torch.where(idx == e)
-            up, down = self.store.decode(records[e])  # one expert's float weights alive at a time
-            proj[tok, slot] = _relu2(xs[tok] @ up) @ down
-            del up, down
+        # A long prompt can route to all 256 experts (~9 GB of MXFP4 records), so only a batch is on the GPU at once.
+        for b in range(0, len(needed), self.expert_batch):
+            batch = needed[b : b + self.expert_batch]
+            records = self.store.get_experts(li, batch)
+            for e in batch:
+                tok, slot = torch.where(idx == e)
+                up, down = self.store.decode(records[e])  # one expert's float weights alive at a time
+                proj[tok, slot] = _relu2(xs[tok] @ up) @ down
+                del up, down
+            del records
 
         norm_w = w["mlp.experts.post_expert_norm.weight"]
         flat = F.rms_norm(proj.view(T * self.top_k, H).float(), (H,), eps=self.eps)
@@ -262,23 +272,38 @@ class ErgoStreamingEngine:
         eos_token_id: int | list[int] | None = None,
         seed: int | None = None,
         on_token=None,
+        on_prefill=None,
+        should_stop=None,
+        reuse_prefix: bool = False,
     ) -> GenerationResult:
-        self.reset()
+        """With reuse_prefix, a prompt that extends the tokens already fed (e.g. the next turn of a chat) only
+        runs the new suffix. on_prefill(stats, reused_tokens) fires after the prompt; should_stop() is checked
+        after every token."""
+        prompt_ids = list(prompt_ids)
+        reused = len(self.fed)
+        if not (reuse_prefix and 0 < reused < len(prompt_ids) and prompt_ids[:reused] == self.fed):
+            self.reset()
+            reused = 0
         eos = eos_token_id if eos_token_id is not None else self.cfg.eos_token_id
         eos = set(eos if isinstance(eos, list) else [eos] if eos is not None else [])
         gen = torch.Generator(device="cpu")
         if seed is not None:
             gen.manual_seed(seed)
 
-        ids = torch.tensor(prompt_ids, dtype=torch.long)
-        logits, pre = self._timed(lambda: self.forward(ids), len(prompt_ids))
-        result = GenerationResult(token_ids=[], prefill=pre)
+        ids = torch.tensor(prompt_ids[reused:], dtype=torch.long)
+        logits, pre = self._timed(lambda: self.forward(ids), len(ids))
+        result = GenerationResult(token_ids=[], prefill=pre, reused_tokens=reused)
+        if on_prefill is not None:
+            on_prefill(pre, reused)
         for _ in range(max_new_tokens):
             tok = self._sample(logits[-1], temperature, top_p, gen)
             result.token_ids.append(tok)
             if on_token is not None:
                 on_token(tok)
             if tok in eos or len(result.token_ids) == max_new_tokens:
+                break
+            if should_stop is not None and should_stop():
+                result.stopped = True
                 break
             logits, st = self._timed(lambda: self.forward(torch.tensor([tok])), 1)
             result.decode.append(st)
