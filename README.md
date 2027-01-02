@@ -19,15 +19,58 @@ are read, in parallel from every storage copy that has them.
 | `tests/test_server.py` | Chat streaming, thinking channels, request validation, KV prefix reuse, stop. |
 | `tests/test_tiers.py` | Partial and mismatched sources, cache admission under cyclic access, dense pinning. |
 
-## Usage (on the EC2 box, `~/ergo-stream`)
+## Getting started
+
+### Requirements
+
+| Need | Tested with | Why |
+|---|---|---|
+| NVIDIA GPU, 24 GB | A10G, driver 595 | The math runs in bf16. The cache sizes below assume about 22 GiB usable. |
+| About 16 GB RAM | g5.xlarge | Dense prefetch and the OS page cache. |
+| About 1.2 TB of disk | EBS, EFS, NVMe | 584 GiB raw checkpoint plus a 584 GB packed copy. The raw copy can be deleted after repacking. |
+| Fast storage | ~1–1.5 GB/s combined | Time per token is almost all read time (see Storage tiers). |
+
+### Install and test
 
 ```bash
-.venv/bin/python -m pytest -q                                   # parity tests (about 10 s)
-PYTHONPATH=. .venv/bin/python -m ergo_stream.repack SRC_HF_DIR PACKED_DIR
-PYTHONPATH=. .venv/bin/python -m ergo_stream.server PACKED_DIR --dense-cache-gb 8 --expert-cache-gb 8
+git clone https://github.com/dde-dpk/ergo-stream.git && cd ergo-stream
+python3.12 -m venv .venv && . .venv/bin/activate
+pip install torch --index-url https://download.pytorch.org/whl/cu132   # pick the CUDA build for your driver
+pip install -e ".[test]"
+pytest -q   # 38 tests against a tiny random Ergo; no download needed (~20 s on a GPU)
 ```
 
-To reach the server from Windows, open an SSH tunnel with plink (`-L 127.0.0.1:8100:127.0.0.1:8100`).
+Tested with torch 2.16 and transformers 5.27.1. Transformers 5.27 or newer is needed, because that's the
+first version with Ergo support.
+
+### Download and repack the model (one time)
+
+```bash
+hf download Amazon-FMR/Ergo --local-dir /data/ergo          # 584 GiB
+PYTHONPATH=. python -m ergo_stream.repack /data/ergo /data/ergo-packed
+```
+
+If the model is gated on Hugging Face, accept its terms first and run `hf auth login`. The download took
+about 18 minutes on the EC2 box. The repack is limited by disk speed, and at EBS's 87 MB/s baseline it takes
+hours.
+
+### Run the chat server
+
+```bash
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True PYTHONPATH=. python -m ergo_stream.server /data/ergo-packed \
+  --host 127.0.0.1 --port 8100 --dense-cache-gb 12 --expert-cache-gb 1
+```
+
+Open `http://localhost:8100/`. On a remote machine, forward the port over SSH:
+`ssh -L 127.0.0.1:8100:127.0.0.1:8100 user@host`, or plink with the same `-L`. Add other copies of the packed
+directory with `--source PATH:THREADS`, fastest first (see Storage tiers). Keep `--host 127.0.0.1`: the server
+has no authentication.
+
+For a one-off benchmark without the server:
+`PYTHONPATH=. python -m ergo_stream.bench /data/ergo-packed --max-new 4 --dense-cache-gb 12 --expert-cache-gb 1`.
+
+The `demo/*.sh` scripts are the exact commands used on the EC2 box (`/mnt/efs`, `/mnt/nvme`, `/home/ec2-user`).
+Adjust the paths before reusing them.
 
 ## Chat page
 
